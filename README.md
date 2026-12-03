@@ -2,9 +2,8 @@
 
 WorkBuddy 内容安全审计插件：把**用户输入、工具调用、工具结果、模型输出**四个通道的内容送到防火墙后端做判定，命中则拦截 / 二次确认 / 记录告警。
 
-逻辑移植自 OpenClaw 安全插件 `tomzang_plungin`（v2026-10-02），安装流程沿用该仓库的
-`install.sh` 设计（参数解析 → 部署 → 写配置 → 注册设备 → 校验 → 自动备份），
-并补齐了 Windows 端：`install.bat` 双击即可，PowerShell 与 bash 两端复用同一个安装内核
+安装一行命令完成：参数解析 → 部署 → 写配置 → 注册设备 → 校验 → 自动备份。
+Windows 端 `install.bat` 双击即可，PowerShell 与 bash 两端复用同一个安装内核
 `dist/install-helper.mjs`，行为完全一致。
 
 ```
@@ -39,21 +38,21 @@ chmod +x install.sh uninstall.sh
 ./install.sh http://${防火墙服务地址}/ ${页面上生成的 key}
 ```
 
-### Windows（单文件一键）
+### Windows（单文件一键，开箱即用）
 
 ```powershell
-irm https://cdn.jsdelivr.net/gh/nideyeye/tomzang_plungin@workbuddy/install.ps1 -OutFile install.ps1; powershell -ExecutionPolicy Bypass -File .\install.ps1 -FirewallUrl http://${防火墙服务地址}/ -AuthKey ${页面上生成的 key}
+[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm 'https://cdn.jsdelivr.net/gh/nideyeye/tomzang_plungin@workbuddy/install.ps1' -OutFile install.ps1; powershell -ExecutionPolicy Bypass -File ./install.ps1 -FirewallUrl http://${防火墙服务地址}/ -AuthKey ${页面上生成的 key}
 ```
 
-> jsDelivr CDN 有约 12 小时缓存：刚推送的新版本可能要等缓存刷新才生效，急用可在链接域名前拼 `https://ghproxy.net/` 加速代理前缀直连 GitHub。
+> jsDelivr CDN 有约 12 小时缓存：刚推送的新版本可能要等缓存刷新才生效，急用可在链接域名前拼 `https://gh-proxy.com/` 加速代理前缀直连 GitHub。
 
 双击 **`install.bat`**（完整包内）会转调 `install.ps1`（无参时同样会被校验拦下并提示填地址与密钥），或：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -FirewallUrl http://${防火墙服务地址}/ -AuthKey ${页面上生成的 key}
+powershell -ExecutionPolicy Bypass -File ./install.ps1 -FirewallUrl http://${防火墙服务地址}/ -AuthKey ${页面上生成的 key}
 ```
 
-前置依赖只有一个：**Node.js ≥ 18**（脚本找不到 node 会直接报错并给出安装指引）。
+前置依赖：macOS / Linux 需要 **Node.js ≥ 18**；Windows 无需预先安装 Node.js（未检测到本机 Node.js ≥ 18 时，`install.ps1` 会自动下载便携版运行时到 `~/.workbuddy/runtime/node`，无需管理员权限）。
 
 ---
 
@@ -116,10 +115,61 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -FirewallUrl http://${防
 | `debug` | `false` | 调试日志 |
 | `enabled` | `true` | 总开关 |
 | `toolWhitelist` | `WebSearch/WebFetch/Glob/Grep/TodoWrite/Task*` | 跳过送审的工具（**Read 不放行**，否则 SKILL.md 正文审计会被跳过） |
+| `auditToolResult` | `true` | PostToolUse 工具结果送审开关 |
+| `auditOutput` | `true` | Stop 模型输出送审开关 |
 | `onMaskedInput` / `onMaskedOutput` | `log` | 命中脱敏时仅记录（`log`）还是阻断（`block`） |
 | `onBlockedOutput` | `block` | Stop 判 block 时打回让模型重答一次（`block`）还是只告警（`log`） |
 | `outputAuditIncludesPrompt` | `false` | Stop 阶段是否连用户提问一起送审。默认只审模型自己说的话 |
 | `blockTip` / `blockMessage` | 内置文案 | 拦截提示 |
+
+---
+
+## 实现逻辑
+
+钩子是独立 node 进程：宿主把事件 JSON 从 stdin 喂给 `guard.mjs <mode>`，插件按「抽文本 → 降噪 → 送审 → 按判定选出口」处理。三个模块分工：`guard.mjs`（模式分发 + 出口协议）、`firewall.mjs`（配置 / 审计 API 客户端 / 设备指纹 / 日志）、`extract.mjs`（文本抽取与降噪）。
+
+### 钩子 → 模式 → 出口
+
+| 事件 | mode | 审什么 | 送审字段 | 判 block 时 |
+|---|---|---|---|---|
+| SessionStart / SessionEnd | `session` | 不送审，只记会话日志 | — | — |
+| UserPromptSubmit / UserPromptExpansion | `input` | 用户输入（剥注入标签与元数据前缀后） | stage=input, source=text | `exit 2` + `decision:"block"`，提示语为 `blockTip` |
+| PreToolUse | `tool` | 工具参数 JSON；参数指向 `*/SKILL.md` 时改审 skill 正文 | stage=input, source=tool_call / skill | `exit 2` + `permissionDecision:"deny"` |
+| PostToolUse | `tool_result` | 工具入参 + 执行结果（stdout/stderr） | stage=output, source=tool_result | 结果已产生无法拦截，只告警留痕 |
+| Stop | `output` | 转录里最后一条 assistant 纯文本 | stage=output, source=text | 打回让模型重答一次，或只告警（`onBlockedOutput`） |
+
+出口协议三类：放行（`exit 0`，stdout 空）、二次确认（`exit 0` + `permissionDecision:"ask"`，仅 PreToolUse）、阻断（`exit 2` + `decision:"block"` / `permissionDecision:"deny"`）。
+
+input / output 按 `result` 判 block，tool / skill 按 `action` 判：`block` 拒绝，`pass` 或空放行，`review` / `warn` 等其余值转二次确认。
+
+### Stop 的打回与防死循环
+
+Stop 判 block 且 `onBlockedOutput:"block"` 时打回重答，reason 是喂给模型的可执行指令（"移除敏感信息后重新组织回答"），不是面向用户的 `blockTip`。模型重答后的第二次 Stop 携带 `stop_hook_active:true`，插件直接放行，**最多打回一次**。
+
+### fail-open
+
+后端不可达、超时、响应异常、脚本报错，一律视为 `pass` 放行，只写日志。放行的 tool 调用只写 debug 日志，异常与告警才落 info，避免日志堆满参数原文。
+
+### 文本抽取与降噪（extract.mjs）
+
+| 规则 | 目的 |
+|---|---|
+| content 数组只取 `type:"text"` 块，`tool_use` / `tool_result` / `thinking` 丢弃 | 否则工具回显会被整包序列化进送审文本，正常回复连带被判 block |
+| 剥离宿主注入标签（`<system-reminder>`、memories 等）与元数据前缀（Runtime 行、message_id、时间戳） | 注入的上下文不是用户输入 |
+| 内置命令（`/new` `/clear` …）与系统内部请求跳过送审 | 不是用户真实表达 |
+| Stop 只审最后一条 assistant 文本，默认不连用户提问一起送（`outputAuditIncludesPrompt` 控制） | 用户贴敏感材料时不连带误伤模型的回复 |
+
+### 脱敏命中的处理
+
+hook 无法改写已发出的 prompt / 已生成的回复，`masked_content` 不能原地替换，只有两种处置：`log`（默认，记日志）或 `block`（input 拦下提问 / output 打回重答），由 `onMaskedInput` / `onMaskedOutput` 分别控制。
+
+### 设备指纹（device_id）
+
+取 CPU / 主板 / 磁盘 / 网卡等多源硬件标识拼接后 SHA256，取不到时退化为 hostname 等系统信息。安装时设备注册与运行时送审走**同一个指纹函数**，保证 device_id 一致。
+
+### 运行时环境变量
+
+config.json 之后可用环境变量临时覆盖（优先级更高）：`WB_FIREWALL_URL` / `WB_FIREWALL_AUTH_KEY` / `WB_FIREWALL_DEBUG` / `WB_FIREWALL_TIMEOUT` / `WB_FIREWALL_ENABLED`；`WB_FIREWALL_ROOT` 指定插件根目录。
 
 ---
 
@@ -139,7 +189,7 @@ echo '{"prompt":"hello"}' | "$NODE" "$TARGET/dist/guard.mjs" input
 
 **抽文本规则（关键）**：只取 `type === 'text'` 的内容块，`tool_use` / `tool_result` / `thinking`
 一律丢弃。否则工具回显（日志、文件内容、命令输出）会被整包序列化进送审文本，模型一句正常的话
-也会被连带判 block —— 首次接生产就踩过这个坑。
+也会被连带判 block。
 
 **死循环防护**：Stop 被阻会后模型重答，第二次 Stop 携带 `stop_hook_active: true`，插件直接放行，最多打回一次。
 

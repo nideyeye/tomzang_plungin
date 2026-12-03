@@ -33,13 +33,15 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# Windows PowerShell 5.1 默认不启用 TLS 1.2，提前开启以兼容 GitHub / CDN / 镜像站
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 
 $PLUGIN_ID = "wb-firewall-guard"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 # 引导下载：脚本旁边没有 dist\ 时按顺序尝试这些下载源（GitHub 直连优先，失败自动换国内可达的加速镜像）
 # WB_FIREWALL_PKG_URL 可整体覆盖（设置后只走这一个地址，调试/镜像用）
 $PkgBase = "https://github.com/nideyeye/tomzang_plungin/archive/refs/heads/workbuddy.zip"
-$PackageUrls = @($PkgBase, "https://ghproxy.net/$PkgBase", "https://gh-proxy.com/$PkgBase")
+$PackageUrls = @($PkgBase, "https://gh-proxy.com/$PkgBase")
 if ($env:WB_FIREWALL_PKG_URL) { $PackageUrls = @($env:WB_FIREWALL_PKG_URL) }
 $PkgDir = Join-Path $ScriptDir "wb-firewall-guard-pkg"
 $Root = ""   # 安装包根目录：脚本所在目录本身，或引导下载的解压目录，由完整性检测决定
@@ -75,11 +77,27 @@ function Show-Usage {
 
 if ($Help) { Show-Usage; exit 0 }
 
-# -------- 依赖：node --------
+# -------- 依赖：node（本机无 >= 18 时自动下载便携版到 $HOME\.workbuddy\runtime\node） --------
+$PortableNodeVersion = "v22.14.0"
+$PortableNodeDir = Join-Path (Join-Path (Join-Path $HOME ".workbuddy") "runtime") "node"
+$PortableNodeExe = Join-Path $PortableNodeDir "node.exe"
+
+function Test-NodeVersion([string]$Bin) {
+    if (-not $Bin -or -not (Test-Path $Bin)) { return $false }
+    try {
+        $v = (& $Bin --version 2>$null)
+        if ($v -match '^v(\d+)\.') {
+            return ([int]$Matches[1] -ge 18)
+        }
+    } catch { }
+    return $false
+}
+
 function Find-Node {
     $cmd = Get-Command node -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
+    if ($cmd -and (Test-NodeVersion $cmd.Source)) { return $cmd.Source }
     $candidates = @(
+        $PortableNodeExe,
         (Join-Path $env:ProgramFiles "nodejs\node.exe"),
         (Join-Path ${env:ProgramFiles(x86)} "nodejs\node.exe"),
         (Join-Path $env:LOCALAPPDATA "Programs\nodejs\node.exe"),
@@ -88,19 +106,81 @@ function Find-Node {
         (Join-Path $env:USERPROFILE ".volta\bin\node.exe")
     )
     foreach ($c in $candidates) {
-        if ($c -and (Test-Path $c)) { return $c }
+        if ($c -and (Test-NodeVersion $c)) { return $c }
     }
+    return $null
+}
+
+function Install-PortableNode {
+    $arch = "x64"
+    if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64") {
+        $arch = "arm64"
+    }
+    $zipName = "node-$PortableNodeVersion-win-$arch.zip"
+    $nodeUrls = @(
+        "https://registry.npmmirror.com/-/binary/node/$PortableNodeVersion/$zipName",
+        "https://nodejs.org/dist/$PortableNodeVersion/$zipName"
+    )
+    if ($env:WB_NODE_ZIP_URL) { $nodeUrls = @($env:WB_NODE_ZIP_URL) }
+
+    $tmpZip = Join-Path ([System.IO.Path]::GetTempPath()) "wbfg-node.zip"
+    $tmpExtract = Join-Path ([System.IO.Path]::GetTempPath()) "wbfg-node-extract"
+    $downloaded = $false
+
+    foreach ($u in $nodeUrls) {
+        Write-Log "未检测到 Node.js >= 18，正在自动下载便携版运行时: $u"
+        try {
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 180 $u -OutFile $tmpZip
+            $downloaded = $true
+            break
+        } catch {
+            Write-WarnMsg "Node.js 下载源失败，换下一个源重试: $($_.Exception.Message)"
+        }
+    }
+    if (-not $downloaded) {
+        if (Test-Path $tmpZip) { Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue }
+        return $null
+    }
+
+    try {
+        if (Test-Path $tmpExtract) { Remove-Item -Recurse -Force $tmpExtract }
+        New-Item -ItemType Directory -Path $tmpExtract -Force | Out-Null
+        Expand-Archive -Path $tmpZip -DestinationPath $tmpExtract -Force
+
+        $extractedDir = Get-ChildItem $tmpExtract -Directory | Select-Object -First 1
+        if (-not $extractedDir -or -not (Test-Path (Join-Path $extractedDir.FullName "node.exe"))) {
+            Write-ErrMsg "便携版 Node.js 解压目录异常"
+            return $null
+        }
+
+        $runtimeParent = Split-Path -Parent $PortableNodeDir
+        if (-not (Test-Path $runtimeParent)) { New-Item -ItemType Directory -Path $runtimeParent -Force | Out-Null }
+        if (Test-Path $PortableNodeDir) { Remove-Item -Recurse -Force $PortableNodeDir }
+        Move-Item -Path $extractedDir.FullName -Destination $PortableNodeDir
+        Write-Log "便携版 Node.js 已就绪: $PortableNodeExe"
+    } catch {
+        Write-ErrMsg "解压或部署便携版 Node.js 失败: $($_.Exception.Message)"
+        return $null
+    } finally {
+        if (Test-Path $tmpZip) { Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue }
+        if (Test-Path $tmpExtract) { Remove-Item -Recurse -Force $tmpExtract -ErrorAction SilentlyContinue }
+    }
+
+    if (Test-NodeVersion $PortableNodeExe) { return $PortableNodeExe }
     return $null
 }
 
 $NodeBin = Find-Node
 if (-not $NodeBin) {
-    Write-ErrMsg "未找到 node（需要 >= 18）。请先安装 Node.js: https://nodejs.org/"
+    $NodeBin = Install-PortableNode
+}
+if (-not $NodeBin) {
+    Write-ErrMsg "未找到 node（需要 >= 18），且自动下载便携版失败。请检查网络或手动安装 Node.js: https://nodejs.org/"
     exit 2
 }
 $nodeVersion = (& $NodeBin --version 2>$null)
 Write-Log "node = $NodeBin ($nodeVersion)"
-Write-Log "安装脚本版本: v3 (2026-10-19)"
+Write-Log "安装脚本版本: v4 (2026-12-03)"
 
 # -------- 安装包完整性：单文件运行时自动从 GitHub 引导下载整包 --------
 function Test-PackageComplete([string]$Dir) {
