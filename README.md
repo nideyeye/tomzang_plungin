@@ -20,6 +20,8 @@ Windows 端 `install.bat` 双击即可，PowerShell 与 bash 两端复用同一�
 
 ---
 
+> 当前已适配 WorkBuddy 最新版本 **5.12.3**（适配于 2026-12-10，插件版本 v2026-12-10）<!-- AUTOUPDATE:supported-version -->
+
 ## 一键安装
 
 脚本会先检测所在目录的安装包完整性：只下载了单个 install 脚本也没关系，会自动下载整包（依次尝试 GitHub 直连 → `ghproxy.net` → `gh-proxy.com` 加速镜像）解压到脚本旁的 `wb-firewall-guard-pkg/` 再继续；所有源都失败时回退本地缓存。单文件下载地址优先用 jsDelivr CDN（`raw.githubusercontent.com` 在部分网络不可达），`WB_FIREWALL_PKG_URL` 可覆盖整包地址。

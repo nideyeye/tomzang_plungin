@@ -16,7 +16,7 @@ import { execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 export const PLUGIN_ID = 'wb-firewall-guard';
-export const PLUGIN_VERSION = 'v1.0.0';
+export const PLUGIN_VERSION = 'v2026-12-10';
 export const LOG_PREFIX = '[wb-firewall-guard]';
 export const FIREWALL_API_PATH = '/api/firewall/openclaw/validate';
 
