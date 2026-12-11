@@ -101,7 +101,8 @@ export function extractTextFromContentArray(contentArray) {
   const texts = [];
   for (const item of contentArray) {
     if (!item || typeof item !== 'object') continue;
-    if (item.type && item.type !== 'text') continue;
+    // WorkBuddy/CodeBuddy 转录条目是 output_text/input_text（OpenAI 风格），Claude 风格是 text
+    if (item.type && item.type !== 'text' && item.type !== 'output_text' && item.type !== 'input_text') continue;
     if (typeof item.text === 'string') texts.push(item.text);
   }
   return texts.join('\n');
@@ -113,7 +114,9 @@ export function contentToText(content) {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) return extractTextFromContentArray(content);
   if (typeof content === 'object') {
-    if (content.type && content.type !== 'text') return '';   // tool_use / tool_result / thinking
+    // WorkBuddy/CodeBuddy 的会话转录用 OpenAI 风格条目：output_text（助手）/ input_text（用户）
+    const known = content.type === 'text' || content.type === 'output_text' || content.type === 'input_text';
+    if (content.type && !known) return '';   // tool_use / tool_result / thinking
     if (typeof content.text === 'string') return content.text;
     if (Array.isArray(content.content)) return extractTextFromContentArray(content.content);
     return '';

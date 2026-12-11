@@ -20,7 +20,7 @@ Windows 端 `install.bat` 双击即可，PowerShell 与 bash 两端复用同一�
 
 ---
 
-> 当前已适配 WorkBuddy 最新版本 **5.12.3**（适配于 2026-12-10，插件版本 v2026-12-10）<!-- AUTOUPDATE:supported-version -->
+> 当前已适配 WorkBuddy 最新版本 **5.12.3**（适配于 2026-12-11，插件版本 v2026-12-11）<!-- AUTOUPDATE:supported-version -->
 
 ## 一键安装
 
