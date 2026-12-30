@@ -10,6 +10,7 @@ OpenCode 插件 — 记录用户输入和工具调用日志，并集成 OpenClaw
 - 捕获所有工具调用（bash、read、edit、write、grep 等），输出 `[TOOL:名称]` 日志和参数摘要
 - 捕获工具执行结果，输出 `[TOOL_RESULT:名称]` 日志
 - 集成防火墙 API，对用户输入、工具调用和工具结果进行安全检测
+- 脱敏放行：防火墙返回 `masked_content.prompt` 时用脱敏文本替换发送给模型的用户输入；`masked_content.response` 替换工具结果与模型输出
 - Skill 按需审计：agent 调用 `skill` 工具加载技能时，读取对应 `SKILL.md` 全文送防火墙检测（`source=skill`），违规则阻止该技能加载
 - 检测到违规内容时拦截：用户输入改写为拦截说明、工具拒绝执行、工具结果替换为拦截提示，并视情况中断当前会话
 - 插件加载/卸载时打印状态
@@ -257,9 +258,10 @@ Shell命令链
 
 | 钩子 | 触发时机 | 用途 |
 |------|---------|------|
-| `session.hook("prompt")` | 用户发送消息时 | 提取文本 → 日志 → 防火墙审计 → 拦截改写或放行 |
+| `session.hook("prompt")` | 用户发送消息时 | 提取文本 → 日志 → 防火墙审计 → 拦截/脱敏改写或放行 |
 | `tool.hook("execute.before")` | 工具执行前 | 获取工具名和参数 → 日志 → 防火墙审计 → 抛错拦截或放行 |
-| `tool.hook("execute.after")` | 工具执行后 | 获取工具结果 → 日志 → 防火墙审计 → 替换结果或放行 |
+| `tool.hook("execute.after")` | 工具执行后 | 获取工具结果 → 日志 → 防火墙审计 → 拦截/脱敏替换或放行 |
+| `session.hook("http.response")` | 模型响应返回时 | 审计主请求响应 → 拦截或 `masked_content.response` 替换输出 |
 | cleanup（setup 返回值） | 插件卸载时 | 打印卸载消息 |
 
 **数据流：**

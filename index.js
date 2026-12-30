@@ -78,6 +78,92 @@ function isFirewallBlocked(fwData) {
   return fwData.result === "block";
 }
 
+// 防火墙返回的脱敏文本（与原文不同才返回，否则空串）
+function getMaskedText(fwData, field, originalText) {
+  if (!fwData || !fwData.masked_content || typeof fwData.masked_content !== "object") return "";
+  var value = fwData.masked_content[field];
+  if (typeof value !== "string" || value.length === 0 || value === originalText) return "";
+  return value;
+}
+
+// ─── 模型输出响应解析/构造（http.response 钩子用） ───
+function responseIsSse(resp) {
+  try {
+    return String(resp.headers.get("content-type") || "").toLowerCase().includes("text/event-stream");
+  } catch (_) {
+    return false;
+  }
+}
+
+function extractAssistantTextFromSseText(bodyText) {
+  var texts = [];
+  var lines = String(bodyText || "").split("\n");
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i].trim();
+    if (line.indexOf("data:") !== 0) continue;
+    var data = line.slice(5).trim();
+    if (!data || data === "[DONE]") continue;
+    try {
+      var obj = JSON.parse(data);
+      var choice = obj && obj.choices && obj.choices[0];
+      if (!choice) continue;
+      if (choice.delta && typeof choice.delta.content === "string") texts.push(choice.delta.content);
+      else if (choice.message && typeof choice.message.content === "string") texts.push(choice.message.content);
+    } catch (_) {}
+  }
+  return texts.join("");
+}
+
+function extractAssistantTextFromJsonText(bodyText) {
+  try {
+    var obj = JSON.parse(bodyText);
+    if (obj && obj.choices && obj.choices[0]) {
+      var choice = obj.choices[0];
+      if (choice.message && typeof choice.message.content === "string") return choice.message.content;
+      if (typeof choice.text === "string") return choice.text;
+    }
+    if (obj && Array.isArray(obj.content)) {
+      var texts = [];
+      for (var i = 0; i < obj.content.length; i++) {
+        if (obj.content[i] && obj.content[i].type === "text" && typeof obj.content[i].text === "string") texts.push(obj.content[i].text);
+      }
+      return texts.join("");
+    }
+    if (obj && typeof obj.response === "string") return obj.response;
+    if (obj && typeof obj.output === "string") return obj.output;
+  } catch (_) {}
+  return "";
+}
+
+function buildMaskedSseBody(replacementText) {
+  var id = "chatcmpl-tomzang-masked";
+  var chunk = {
+    id: id,
+    object: "chat.completion.chunk",
+    created: Math.floor(Date.now() / 1000),
+    model: "tomzang-security",
+    choices: [{ index: 0, delta: { content: replacementText }, finish_reason: null }],
+  };
+  var finish = {
+    id: id,
+    object: "chat.completion.chunk",
+    created: Math.floor(Date.now() / 1000),
+    model: "tomzang-security",
+    choices: [{ index: 0, delta: { content: "" }, finish_reason: "stop" }],
+  };
+  return "data: " + JSON.stringify(chunk) + "\n\ndata: " + JSON.stringify(finish) + "\n\ndata: [DONE]\n\n";
+}
+
+function buildMaskedJsonBody(replacementText) {
+  return JSON.stringify({
+    id: "chatcmpl-tomzang-masked",
+    object: "chat.completion",
+    created: Math.floor(Date.now() / 1000),
+    model: "tomzang-security",
+    choices: [{ index: 0, message: { role: "assistant", content: replacementText }, finish_reason: "stop" }],
+  });
+}
+
 function buildBlockResponse(fwData, defaultMsg) {
   var reason = fwData.violation_reason || "";
   var hitRulesText = buildHitRulesText(fwData.hit_rules);
@@ -243,14 +329,14 @@ function getDeviceId() {
   }
 }
 
-async function callFirewallApi(config, prompt, response, source, sessionId) {
+async function callFirewallApi(config, prompt, response, source, sessionId, stage) {
   var url = config.firewallUrl.replace(/\/+$/, "") + "/api/firewall/openclaw/validate";
   var deviceId = getDeviceId();
   var body = {
     auth_key: config.authKey,
     session_id: sessionId || generateId(),
     trace_id: generateId(),
-    stage: source === "tool_result" ? "output" : "input",
+    stage: stage || (source === "tool_result" ? "output" : "input"),
     source_app: "opencode",
     source: source,
     content_type: "text",
@@ -512,6 +598,8 @@ export default {
 
     var directory = (ctx.location && ctx.location.directory) || process.cwd();
     var hasFirewall = !!(config.firewallUrl && config.authKey);
+    // 各会话最近一次用户输入，供模型输出审计作为 content.prompt
+    var lastUserPromptBySession = {};
 
     function log() {
       if (!config.debug) return;
@@ -599,6 +687,7 @@ export default {
       if (!text) return;
 
       log("[" + ts() + "] [USER] " + text.slice(0, 500));
+      lastUserPromptBySession[p.sessionID] = text;
 
       if (!hasFirewall) return;
 
@@ -618,6 +707,12 @@ export default {
             blockMsg +
             "\n</system-reminder>";
           logForce("[" + ts() + "] [BLOCK] 已在发送前替换被拦截用户输入");
+          return;
+        }
+        var maskedPrompt = getMaskedText(fwData, "prompt", text);
+        if (maskedPrompt) {
+          p.prompt.text = maskedPrompt;
+          logForce("[" + ts() + "] [MASK] 已在发送前替换为脱敏用户输入");
         }
       } catch (e) {
         log("[" + ts() + "] [WARN] 防火墙调用失败: " + (e.message || e));
@@ -702,11 +797,62 @@ export default {
           t.result = { output: blockMsg, content: blockMsg };
           abortSession(t.sessionID);
           logForce("[" + ts() + "] [BLOCK] 已替换工具输出为拦截消息");
+          return;
+        }
+        var maskedResult = getMaskedText(fwData, "response", resultText);
+        if (maskedResult) {
+          t.result = { output: maskedResult, content: maskedResult };
+          logForce("[" + ts() + "] [MASK] 工具结果命中脱敏，已替换为脱敏文本");
         }
       } catch (e) {
         log("[" + ts() + "] [WARN] 防火墙调用失败: " + (e.message || e));
       }
     });
+
+    // ─── 模型输出脱敏（V2 session.hook("http.response")，改写主请求响应）───
+    try {
+      await ctx.session.hook("http.response", async function (r) {
+        try {
+          if (!hasFirewall || !r || r.kind !== "primary" || !r.response || !r.response.ok) return;
+          var resp = r.response;
+          var sse = responseIsSse(resp);
+          var raw = "";
+          try {
+            raw = await resp.clone().text();
+          } catch (_) {
+            return;
+          }
+          if (!raw) return;
+          var assistantText = sse ? extractAssistantTextFromSseText(raw) : extractAssistantTextFromJsonText(raw);
+          if (!assistantText) return;
+
+          var originPrompt = lastUserPromptBySession[r.sessionID] || "";
+          var fwData = await callFirewallApi(config, originPrompt, assistantText, "text", r.sessionID, "output");
+          if (isFirewallBlocked(fwData)) {
+            var blockMsg = buildBlockResponse(fwData, config.blockMessage);
+            logForce("[" + ts() + "] [BLOCK] 模型输出被拦截: " + (fwData.violation_reason || ""));
+            var blockHeaders = new Headers();
+            blockHeaders.set("content-type", sse ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8");
+            blockHeaders.set("x-firewall-action", "blocked");
+            r.response = new Response(sse ? buildMaskedSseBody(blockMsg) : buildMaskedJsonBody(blockMsg), { status: resp.status, headers: blockHeaders });
+            logForce("[" + ts() + "] [BLOCK] 已替换模型输出为拦截消息");
+            return;
+          }
+          var maskedResponse = getMaskedText(fwData, "response", assistantText);
+          if (maskedResponse) {
+            var maskedHeaders = new Headers();
+            maskedHeaders.set("content-type", sse ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8");
+            maskedHeaders.set("x-firewall-action", "masked");
+            r.response = new Response(sse ? buildMaskedSseBody(maskedResponse) : buildMaskedJsonBody(maskedResponse), { status: resp.status, headers: maskedHeaders });
+            logForce("[" + ts() + "] [MASK] 模型输出命中脱敏，已替换为脱敏文本");
+          }
+        } catch (e) {
+          log("[" + ts() + "] [WARN] 模型输出审计失败: " + (e.message || e));
+        }
+      });
+    } catch (e) {
+      log("[" + ts() + "] [WARN] 注册 http.response 钩子失败: " + (e.message || e));
+    }
 
     // Cleanup（V2：setup 返回清理函数）
     return function () {
