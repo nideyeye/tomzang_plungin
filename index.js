@@ -1,6 +1,6 @@
 // ─── 配置解析 ───
 
-var PLUGIN_VERSION = "v2026-11-19";
+var PLUGIN_VERSION = "v2026-12-31";
 var fs = require("fs");
 var os = require("os");
 var crypto = require("crypto");
