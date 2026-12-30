@@ -180,6 +180,10 @@ sequenceDiagram
             I->>I: 构造拦截响应
             I-->>OC: 合成的 SSE/JSON 响应
             OC-->>U: 显示拦截消息
+        else 返回 masked_content.prompt（脱敏放行）
+            FW-->>I: {result: "pass", masked_content: {prompt: "..."}}
+            I->>I: 替换请求体中被审计的用户消息为脱敏文本
+            I->>LLM: 转发脱敏后的请求
         else 检测结果为 "pass"
             FW-->>I: {result: "pass"}
             I->>LLM: 转发请求
@@ -227,7 +231,7 @@ flowchart TD
 3. **审计检测**：将完整文本发送到防火墙 API
 4. **响应处理**：
    - `result="block"`：返回构造的 SSE 拦截响应
-   - `masked_content` 存在：返回脱敏后的 SSE 流
+   - `masked_content.response` 存在：返回脱敏后的 SSE 流
    - `result="pass"`：重建原始 SSE 流返回
 
 #### 非流式响应处理

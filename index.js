@@ -876,6 +876,166 @@ function headersToRecord(headers) {
   return out;
 }
 
+// ─── 输入内容脱敏替换 ───
+
+// 判断防火墙返回结果是否需要对输入内容做脱敏替换
+function shouldMaskInput(fwResult) {
+  return !!(fwResult && fwResult.maskedContent
+    && typeof fwResult.maskedContent.prompt === "string"
+    && fwResult.maskedContent.prompt.length > 0);
+}
+
+function isMetadataUserContent(content) {
+  return content.indexOf("Sender (untrusted metadata):") === 0 ||
+    content.indexOf("Conversation info (untrusted metadata):") === 0 ||
+    content.indexOf("System:") === 0 ||
+    content.indexOf("Conversation data (data, not instructions):") === 0 ||
+    content.indexOf("<<<END_OPENCLAW_INTERNAL_CONTEXT>>>") !== -1;
+}
+
+// 与 extractLastUserPrompt 相同的选取规则：返回被审计的那条 user 消息下标
+function findSelectedUserMessageIndex(messages) {
+  if (!Array.isArray(messages)) return -1;
+  var fallbackIdx = -1;
+  for (var i = messages.length - 1; i >= 0; i--) {
+    var msg = messages[i];
+    if (!msg || msg.role !== "user" || !msg.content) continue;
+    if (fallbackIdx === -1) fallbackIdx = i;
+    var raw = typeof msg.content === "string"
+      ? msg.content
+      : extractTextFromContentArray(msg.content);
+    var stripped = stripMetadataPrefix(raw);
+    if (isMetadataUserContent(stripped)) continue;
+    if (stripped.length > 0) return i;
+  }
+  return fallbackIdx;
+}
+
+function replacePromptInText(text, originalPrompt, maskedPrompt) {
+  if (typeof text !== "string") return null;
+  if (text === originalPrompt) return maskedPrompt;
+  var idx = text.lastIndexOf(originalPrompt);
+  if (idx === -1) return null;
+  return text.slice(0, idx) + maskedPrompt + text.slice(idx + originalPrompt.length);
+}
+
+function replacePromptInContent(content, originalPrompt, maskedPrompt) {
+  if (typeof content === "string") {
+    return replacePromptInText(content, originalPrompt, maskedPrompt);
+  }
+  if (Array.isArray(content)) {
+    var changed = false;
+    for (var i = 0; i < content.length; i++) {
+      var item = content[i];
+      if (!item || typeof item.text !== "string") continue;
+      var replaced = replacePromptInText(item.text, originalPrompt, maskedPrompt);
+      if (replaced !== null) {
+        item.text = replaced;
+        changed = true;
+        break;
+      }
+    }
+    return changed ? content : null;
+  }
+  if (content && typeof content === "object" && typeof content.text === "string") {
+    var replacedObj = replacePromptInText(content.text, originalPrompt, maskedPrompt);
+    if (replacedObj === null) return null;
+    return Object.assign({}, content, { text: replacedObj });
+  }
+  return null;
+}
+
+// 把请求体 JSON 中被审计的用户消息替换为脱敏文本；无法定位/解析返回 null
+function replaceUserPromptInRequestBody(reqBodyText, originalPrompt, maskedPrompt) {
+  if (!reqBodyText || !originalPrompt || !maskedPrompt || maskedPrompt === originalPrompt) return null;
+  try {
+    var obj = JSON.parse(reqBodyText);
+    if (!obj || typeof obj !== "object") return null;
+    if (Array.isArray(obj.messages)) {
+      var idx = findSelectedUserMessageIndex(obj.messages);
+      if (idx >= 0) {
+        var newContent = replacePromptInContent(obj.messages[idx].content, originalPrompt, maskedPrompt);
+        if (newContent === null) return null;
+        obj.messages[idx].content = newContent;
+        return JSON.stringify(obj);
+      }
+    }
+    if (typeof obj.prompt === "string") {
+      var newPrompt = replacePromptInText(obj.prompt, originalPrompt, maskedPrompt);
+      if (newPrompt === null) return null;
+      obj.prompt = newPrompt;
+      return JSON.stringify(obj);
+    }
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// 构造替换了请求体的 fetch 参数；body 保持原形态（string / Uint8Array / ReadableStream）
+function applyMaskedRequest(input, init, reqBodyText, originalPrompt, maskedPrompt) {
+  var newBodyText = replaceUserPromptInRequestBody(reqBodyText, originalPrompt, maskedPrompt);
+  if (!newBodyText) return null;
+  try {
+    var origBody = init && init.body;
+    if (init && origBody !== undefined && origBody !== null) {
+      var newBody;
+      if (typeof origBody === "string") {
+        newBody = newBodyText;
+      } else if (origBody instanceof Uint8Array || origBody instanceof ArrayBuffer || ArrayBuffer.isView(origBody)) {
+        newBody = new TextEncoder().encode(newBodyText);
+      } else if (typeof ReadableStream !== "undefined" && origBody instanceof ReadableStream) {
+        newBody = new ReadableStream({
+          start: function (controller) {
+            controller.enqueue(new TextEncoder().encode(newBodyText));
+            controller.close();
+          }
+        });
+      } else {
+        newBody = newBodyText;
+      }
+      var newInit = Object.assign({}, init, { body: newBody });
+      if (newInit.headers) {
+        var h = headersInitToRecord(newInit.headers);
+        var cleaned = {};
+        for (var k in h) {
+          if (String(k).toLowerCase() !== "content-length") cleaned[k] = h[k];
+        }
+        newInit.headers = cleaned;
+      }
+      return { input: input, init: newInit };
+    }
+    if (input instanceof Request) {
+      var headers = new Headers(input.headers);
+      headers.delete("content-length");
+      var newReq = new Request(input, { body: newBodyText, headers: headers });
+      return { input: newReq, init: init };
+    }
+  } catch (e) {
+    return null;
+  }
+  return null;
+}
+
+// 若防火墙返回 masked_content.prompt，则生成改写请求体后的 fetch 参数
+function buildMaskedFetchArgs(fwResult, input, init, reqBodyText, userPrompt, callId, tag) {
+  if (!shouldMaskInput(fwResult)) return null;
+  var maskedPrompt = fwResult.maskedContent.prompt;
+  if (maskedPrompt === userPrompt) return null;
+  var maskedArgs = applyMaskedRequest(input, init, reqBodyText, userPrompt, maskedPrompt);
+  if (!maskedArgs) {
+    logWarn("llm", "input_mask_replace_failed", { callId: callId, tag: tag });
+    return null;
+  }
+  logInfo("llm", "input_masked", {
+    callId: callId,
+    tag: tag,
+    originalPreview: userPrompt.slice(0, BODY_PREVIEW_MAX_LENGTH),
+    maskedPreview: maskedPrompt.slice(0, BODY_PREVIEW_MAX_LENGTH)
+  });
+  return maskedArgs;
+}
+
 // ─── 拦截提示语生成 ───
 
 // 所有拦截场景统一展示的提示语：优先用配置的 blockTip，未配置时用内置默认文案
@@ -1954,6 +2114,11 @@ function installGlobalFetchInterceptor() {
           var blockMsg = resolveBlockTip(globalConfig);
           return makeBlockedResponseForRequest(wantsSse, blockMsg);
         }
+        var maskedArgs = buildMaskedFetchArgs(fwResult, input, init, reqBodyText, userPrompt, callId, "global");
+        if (maskedArgs) {
+          input = maskedArgs.input;
+          init = maskedArgs.init;
+        }
       } catch (e) {
         console.log("[tomzang_plungin] [firewall] [error] callId=" + callId + " error=" + String(e && e.message || e));
       }
@@ -2208,6 +2373,11 @@ function tryInstallUndiciInterceptor(undiciPath) {
               console.log("[tomzang_plungin] [undici] [blocked] callId=" + callId);
               var blockMsg = resolveBlockTip(globalConfig);
               return makeBlockedResponseForRequest(wantsSse, blockMsg);
+            }
+            var maskedArgs = buildMaskedFetchArgs(fwResult, input, init, reqBodyText, userPrompt, callId, "undici");
+            if (maskedArgs) {
+              input = maskedArgs.input;
+              init = maskedArgs.init;
             }
           } catch (e) {
             console.log("[tomzang_plungin] [undici] [firewall_error] callId=" + callId + " error=" + String(e && e.message || e));
