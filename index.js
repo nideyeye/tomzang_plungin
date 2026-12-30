@@ -799,11 +799,49 @@ function requestBodyToText(body) {
   return "";
 }
 
+// 流式请求体（ReadableStream）只能读一次：tee 分叉后一支用于审计读取，
+// 另一支登记在此，由包装器在透传前回填到 init.body（原流经 tee 后不可复用）
+var TEE_BODY_BRANCH = new WeakMap();
+
 async function getRequestBodyText(input, init) {
   if (input instanceof Request) {
     try { return await input.clone().text(); } catch { return ""; }
   }
-  return requestBodyToText(init && init.body);
+  var body = init && init.body;
+  // openclaw 2026.10+ 模型请求体为 ReadableStream（流式 duplex 请求），
+  // 缓冲式解码拿不到内容会导致审计整体旁路；此处 tee 分叉读取全文
+  if (body && typeof ReadableStream !== "undefined" && body instanceof ReadableStream) {
+    try {
+      var pair = body.tee();
+      TEE_BODY_BRANCH.set(init, pair[1]);
+      var reader = pair[0].getReader();
+      var chunks = [];
+      while (true) {
+        var r = await reader.read();
+        if (r.done) break;
+        if (r.value) chunks.push(r.value);
+      }
+      var total = 0;
+      for (var i = 0; i < chunks.length; i++) total += chunks[i].length;
+      var merged = new Uint8Array(total);
+      var off = 0;
+      for (var j = 0; j < chunks.length; j++) { merged.set(chunks[j], off); off += chunks[j].length; }
+      return new TextDecoder("utf-8").decode(merged);
+    } catch (e) {
+      logDebug("fetch", "stream_body_read_error", { error: String(e && e.message || e) });
+      return "";
+    }
+  }
+  return requestBodyToText(body);
+}
+
+// 包装器在 getRequestBodyText 之后立即调用：若请求体已被 tee，用存活分支回填 init.body，
+// 保证后续所有透传路径（含非 LLM 请求提前放行）都携带完整请求体
+function restoreTeeBodyBranch(init) {
+  try {
+    var branch = init && TEE_BODY_BRANCH.get(init);
+    if (branch) init.body = branch;
+  } catch (e) {}
 }
 
 function headersInitToRecord(headersInit) {
@@ -836,6 +874,168 @@ function headersToRecord(headers) {
   var out = {};
   try { headers.forEach(function (v, k) { out[k] = v; }); } catch {}
   return out;
+}
+
+// ─── 输入内容脱敏替换 ───
+
+// 判断防火墙返回结果是否需要对输入内容做脱敏替换
+function shouldMaskInput(fwResult) {
+  return !!(fwResult && fwResult.maskedContent
+    && typeof fwResult.maskedContent.prompt === "string"
+    && fwResult.maskedContent.prompt.length > 0);
+}
+
+function isMetadataUserContent(content) {
+  return content.indexOf("Sender (untrusted metadata):") === 0 ||
+    content.indexOf("Conversation info (untrusted metadata):") === 0 ||
+    content.indexOf("System:") === 0 ||
+    content.indexOf("Conversation data (data, not instructions):") === 0 ||
+    content.indexOf("<<<END_OPENCLAW_INTERNAL_CONTEXT>>>") !== -1;
+}
+
+// 与 extractLastUserPrompt 相同的选取规则：返回被审计的那条 user 消息下标
+function findSelectedUserMessageIndex(messages) {
+  if (!Array.isArray(messages)) return -1;
+  var fallbackIdx = -1;
+  for (var i = messages.length - 1; i >= 0; i--) {
+    var msg = messages[i];
+    if (!msg || msg.role !== "user" || !msg.content) continue;
+    if (fallbackIdx === -1) fallbackIdx = i;
+    var raw = typeof msg.content === "string"
+      ? msg.content
+      : extractTextFromContentArray(msg.content);
+    var stripped = stripMetadataPrefix(raw);
+    if (isMetadataUserContent(stripped)) continue;
+    if (stripped.length > 0) return i;
+  }
+  return fallbackIdx;
+}
+
+function replacePromptInText(text, originalPrompt, maskedPrompt) {
+  if (typeof text !== "string") return null;
+  if (text === originalPrompt) return maskedPrompt;
+  var idx = text.lastIndexOf(originalPrompt);
+  if (idx === -1) return null;
+  return text.slice(0, idx) + maskedPrompt + text.slice(idx + originalPrompt.length);
+}
+
+function replacePromptInContent(content, originalPrompt, maskedPrompt) {
+  if (typeof content === "string") {
+    return replacePromptInText(content, originalPrompt, maskedPrompt);
+  }
+  if (Array.isArray(content)) {
+    var changed = false;
+    for (var i = 0; i < content.length; i++) {
+      var item = content[i];
+      if (!item || typeof item.text !== "string") continue;
+      var replaced = replacePromptInText(item.text, originalPrompt, maskedPrompt);
+      if (replaced !== null) {
+        item.text = replaced;
+        changed = true;
+        break;
+      }
+    }
+    return changed ? content : null;
+  }
+  if (content && typeof content === "object" && typeof content.text === "string") {
+    var replacedObj = replacePromptInText(content.text, originalPrompt, maskedPrompt);
+    if (replacedObj === null) return null;
+    return Object.assign({}, content, { text: replacedObj });
+  }
+  return null;
+}
+
+// 把请求体 JSON 中被审计的用户消息替换为脱敏文本；无法定位/解析返回 null
+function replaceUserPromptInRequestBody(reqBodyText, originalPrompt, maskedPrompt) {
+  if (!reqBodyText || !originalPrompt || !maskedPrompt || maskedPrompt === originalPrompt) return null;
+  try {
+    var obj = JSON.parse(reqBodyText);
+    if (!obj || typeof obj !== "object") return null;
+    if (Array.isArray(obj.messages)) {
+      var idx = findSelectedUserMessageIndex(obj.messages);
+      if (idx >= 0) {
+        var newContent = replacePromptInContent(obj.messages[idx].content, originalPrompt, maskedPrompt);
+        if (newContent === null) return null;
+        obj.messages[idx].content = newContent;
+        return JSON.stringify(obj);
+      }
+    }
+    if (typeof obj.prompt === "string") {
+      var newPrompt = replacePromptInText(obj.prompt, originalPrompt, maskedPrompt);
+      if (newPrompt === null) return null;
+      obj.prompt = newPrompt;
+      return JSON.stringify(obj);
+    }
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// 构造替换了请求体的 fetch 参数；body 保持原形态（string / Uint8Array / ReadableStream）
+function applyMaskedRequest(input, init, reqBodyText, originalPrompt, maskedPrompt) {
+  var newBodyText = replaceUserPromptInRequestBody(reqBodyText, originalPrompt, maskedPrompt);
+  if (!newBodyText) return null;
+  try {
+    var origBody = init && init.body;
+    if (init && origBody !== undefined && origBody !== null) {
+      var newBody;
+      if (typeof origBody === "string") {
+        newBody = newBodyText;
+      } else if (origBody instanceof Uint8Array || origBody instanceof ArrayBuffer || ArrayBuffer.isView(origBody)) {
+        newBody = new TextEncoder().encode(newBodyText);
+      } else if (typeof ReadableStream !== "undefined" && origBody instanceof ReadableStream) {
+        newBody = new ReadableStream({
+          start: function (controller) {
+            controller.enqueue(new TextEncoder().encode(newBodyText));
+            controller.close();
+          }
+        });
+      } else {
+        newBody = newBodyText;
+      }
+      var newInit = Object.assign({}, init, { body: newBody });
+      if (newInit.headers) {
+        var h = headersInitToRecord(newInit.headers);
+        var cleaned = {};
+        for (var k in h) {
+          if (String(k).toLowerCase() !== "content-length") cleaned[k] = h[k];
+        }
+        newInit.headers = cleaned;
+      }
+      return { input: input, init: newInit };
+    }
+    if (input instanceof Request) {
+      var headers = new Headers(input.headers);
+      headers.delete("content-length");
+      var newReq = new Request(input, { body: newBodyText, headers: headers });
+      return { input: newReq, init: init };
+    }
+  } catch (e) {
+    return null;
+  }
+  return null;
+}
+
+function buildMaskedFetchArgsWithPrompt(maskedPrompt, input, init, reqBodyText, userPrompt, callId, tag) {
+  if (!maskedPrompt || maskedPrompt === userPrompt) return null;
+  var maskedArgs = applyMaskedRequest(input, init, reqBodyText, userPrompt, maskedPrompt);
+  if (!maskedArgs) {
+    logWarn("llm", "input_mask_replace_failed", { callId: callId, tag: tag });
+    return null;
+  }
+  logInfo("llm", "input_masked", {
+    callId: callId,
+    tag: tag,
+    originalPreview: userPrompt.slice(0, BODY_PREVIEW_MAX_LENGTH),
+    maskedPreview: maskedPrompt.slice(0, BODY_PREVIEW_MAX_LENGTH)
+  });
+  return maskedArgs;
+}
+
+function buildMaskedFetchArgs(fwResult, input, init, reqBodyText, userPrompt, callId, tag) {
+  if (!shouldMaskInput(fwResult)) return null;
+  return buildMaskedFetchArgsWithPrompt(fwResult.maskedContent.prompt, input, init, reqBodyText, userPrompt, callId, tag);
 }
 
 // ─── 拦截提示语生成 ───
@@ -1604,6 +1804,16 @@ var plugin = {
             message: resolveBlockTip(globalConfig)
           };
         }
+        if (shouldMaskInput(gateResult) && gateResult.maskedContent.prompt !== promptText) {
+          lastGateMask = { original: promptText, masked: gateResult.maskedContent.prompt, at: Date.now() };
+          logDebug("gate", "input_gate_masked_prompt", {
+            sessionId: ctx.sessionId,
+            originalPreview: promptText.slice(0, BODY_PREVIEW_MAX_LENGTH),
+            maskedPreview: gateResult.maskedContent.prompt.slice(0, BODY_PREVIEW_MAX_LENGTH)
+          });
+        } else if (lastGateMask.original === promptText) {
+          lastGateMask = { original: "", masked: "", at: 0 };
+        }
       } catch (e) {
         // fail-open：callFirewallApi 内部已 fail-open，此处兜底防止编程异常导致整回合被 Gate 阻断
         logError("gate", "input_gate_error_failopen", { error: String(e && e.message || e) });
@@ -1992,6 +2202,15 @@ function currentReportingTraceId() {
   return lastRunId ? "run-" + lastRunId : null;
 }
 
+// Gate 主通道审计结果里的脱敏 prompt（fetch 层在官方通道新鲜时不再重复审计，直接复用）
+var lastGateMask = { original: "", masked: "", at: 0 };
+
+function gateMaskFor(userPrompt) {
+  if (!lastGateMask.masked || lastGateMask.original !== userPrompt) return null;
+  if (Date.now() - lastGateMask.at > OFFICIAL_CHANNEL_TTL_MS) return null;
+  return lastGateMask.masked;
+}
+
 // ─── 全局 fetch 包装函数 ───
 // 这个函数在模块加载时立即调用，确保在 provider 初始化之前完成包装
 function installGlobalFetchInterceptor() {
@@ -2016,6 +2235,7 @@ function installGlobalFetchInterceptor() {
     var url = getUrlFromFetchArgs(input);
     var method = getMethodFromFetchArgs(input, init);
     var reqBodyText = await getRequestBodyText(input, init);
+    restoreTeeBodyBranch(init);
 
     // ─── 双重 LLM 检测：provider 匹配 + 智能识别 ───
     var providerUrls = [];
@@ -2073,6 +2293,7 @@ function installGlobalFetchInterceptor() {
     }
 
     // 官方输入门（before_agent_run）新鲜时由其负责输入审计/阻断，fetch 层跳过避免重复上报
+    var maskedPrompt = null;
     if (userPrompt && !shouldSkipFirewall(userPrompt) && !officialInputChannelFresh()) {
       console.log("[tomzang_plungin] [llm] [firewall_check_start] callId=" + callId + " (via fetch fallback)");
       try {
@@ -2085,8 +2306,20 @@ function installGlobalFetchInterceptor() {
           var blockMsg = resolveBlockTip(globalConfig);
           return makeBlockedResponseForRequest(wantsSse, blockMsg);
         }
+        if (shouldMaskInput(fwResult) && fwResult.maskedContent.prompt !== userPrompt) {
+          maskedPrompt = fwResult.maskedContent.prompt;
+        }
       } catch (e) {
         console.log("[tomzang_plungin] [firewall] [error] callId=" + callId + " error=" + String(e && e.message || e));
+      }
+    } else if (userPrompt && !shouldSkipFirewall(userPrompt) && officialInputChannelFresh()) {
+      maskedPrompt = gateMaskFor(userPrompt);
+    }
+    if (maskedPrompt) {
+      var maskedArgs = buildMaskedFetchArgsWithPrompt(maskedPrompt, input, init, reqBodyText, userPrompt, callId, "global");
+      if (maskedArgs) {
+        input = maskedArgs.input;
+        init = maskedArgs.init;
       }
     }
 
@@ -2273,6 +2506,7 @@ function tryInstallUndiciInterceptor(undiciPath) {
         var url = getUrlFromFetchArgs(input);
         var method = getMethodFromFetchArgs(input, init);
         var reqBodyText = await getRequestBodyText(input, init);
+        restoreTeeBodyBranch(init);
 
         // ─── 双重 LLM 检测：provider 匹配 + 智能识别 ───
         var providerUrls = [];
@@ -2328,6 +2562,7 @@ function tryInstallUndiciInterceptor(undiciPath) {
           console.log("[tomzang_plungin] [undici] [firewall_skipped] callId=" + callId + " reason=" + skipReason);
         }
 
+        var maskedPrompt = null;
         if (userPrompt && !shouldSkipFirewall(userPrompt) && !officialInputChannelFresh()) {
           console.log("[tomzang_plungin] [undici] [firewall_check_start] callId=" + callId + " (via fetch fallback)");
           try {
@@ -2340,8 +2575,20 @@ function tryInstallUndiciInterceptor(undiciPath) {
               var blockMsg = resolveBlockTip(globalConfig);
               return makeBlockedResponseForRequest(wantsSse, blockMsg);
             }
+            if (shouldMaskInput(fwResult) && fwResult.maskedContent.prompt !== userPrompt) {
+              maskedPrompt = fwResult.maskedContent.prompt;
+            }
           } catch (e) {
             console.log("[tomzang_plungin] [undici] [firewall_error] callId=" + callId + " error=" + String(e && e.message || e));
+          }
+        } else if (userPrompt && !shouldSkipFirewall(userPrompt) && officialInputChannelFresh()) {
+          maskedPrompt = gateMaskFor(userPrompt);
+        }
+        if (maskedPrompt) {
+          var maskedArgs = buildMaskedFetchArgsWithPrompt(maskedPrompt, input, init, reqBodyText, userPrompt, callId, "undici");
+          if (maskedArgs) {
+            input = maskedArgs.input;
+            init = maskedArgs.init;
           }
         }
 
