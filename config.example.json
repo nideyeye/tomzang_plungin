@@ -10,7 +10,7 @@
   "note": "Read 不放行白名单，否则 SKILL.md 正文审计会被跳过；Bash/Write/Edit/Skill/mcp__* 全部送审。切回本地 mock：WB_FIREWALL_URL=http://127.0.0.1:8790",
   "auditToolResult": true,
   "auditOutput": true,
-  "onMaskedInput": "log",
+  "onMaskedInput": "mask",
   "onMaskedOutput": "log",
   "onBlockedOutput": "block",
   "outputAuditIncludesPrompt": false

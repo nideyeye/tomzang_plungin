@@ -5,7 +5,7 @@
 #    0. 检测安装包完整性：不完整（例如只下载了本脚本一个文件）时自动从 GitHub 下载整包解压后继续
 #    1. 部署插件到 $HOME\.workbuddy\plugins\wb-firewall-guard（旧版本自动备份，只留最近 3 份）
 #    2. 写入 config.json（firewallUrl / authKey / debug / blockTip …）
-#    3. 备份 $HOME\.workbuddy\settings.json 并把 6 个钩子合并进去（幂等）
+#    3. 备份 $HOME\.workbuddy\settings.json 并把 5 个命令钩子合并进去，同时注册启用插件（输入脱敏函数钩子 / mods）
 #    4. 向防火墙后端注册本机设备（device_id 与插件运行时同源）
 #    5. 校验钩子已生效
 #
@@ -185,7 +185,7 @@ Write-Log "安装脚本版本: v4 (2026-12-03)"
 # -------- 安装包完整性：单文件运行时自动从 GitHub 引导下载整包 --------
 function Test-PackageComplete([string]$Dir) {
     if (-not $Dir -or -not (Test-Path $Dir)) { return $false }
-    foreach ($rel in @("dist\install-helper.mjs", "dist\guard.mjs", "dist\firewall.mjs", "dist\extract.mjs", "config.example.json")) {
+    foreach ($rel in @("dist\install-helper.mjs", "dist\guard.mjs", "dist\firewall.mjs", "dist\extract.mjs", "hooks\index.mjs", "hooks\hooks.json", "config.example.json")) {
         if (-not (Test-Path (Join-Path $Dir $rel))) { return $false }
     }
     return $true

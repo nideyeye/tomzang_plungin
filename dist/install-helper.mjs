@@ -24,6 +24,7 @@ import { fileURLToPath } from 'node:url';
 import { getDeviceId, PLUGIN_VERSION } from './firewall.mjs';
 
 const PLUGIN_ID = 'wb-firewall-guard';
+const REGISTRY_ID = `${PLUGIN_ID}@local`;
 const LOG_PREFIX = '[wb-firewall-guard]';
 const KEEP_BACKUPS = 3;
 
@@ -194,14 +195,67 @@ function cmdConfig(args) {
 
 // ───────── hooks ─────────
 
+// 输入侧已迁到 hooks/index.mjs 的函数钩子（prompt.submit），
+// settings 钩子只保留其余通道，避免同一条输入被送审两次。
 const HOOK_SPEC = {
   SessionStart: ['session', 10],
-  UserPromptSubmit: ['input', 15],
   PreToolUse: ['tool', 15],
   PostToolUse: ['tool_result', 15],
   Stop: ['output', 20],
   SessionEnd: ['session', 10],
 };
+
+function registryPathFor(settingsPath) {
+  return path.join(path.dirname(settingsPath), 'plugins', 'installed_plugins.json');
+}
+
+function readRegistry(registryFile) {
+  if (!fs.existsSync(registryFile)) return { version: 2, plugins: {} };
+  const raw = fs.readFileSync(registryFile, 'utf8').trim();
+  if (!raw) return { version: 2, plugins: {} };
+  const parsed = readJson(registryFile, null);
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    fail('hooks', `${registryFile} 不是合法的 JSON 对象，已中止（未做任何修改）`, 2);
+  }
+  if (!parsed.plugins || typeof parsed.plugins !== 'object' || Array.isArray(parsed.plugins)) {
+    parsed.plugins = {};
+  }
+  if (parsed.version === undefined) parsed.version = 2;
+  return parsed;
+}
+
+/** 把本插件登记进 WorkBuddy 已安装插件表，mods（函数钩子）才会被宿主加载 */
+function registerInWorkbuddy(target, settingsPath) {
+  const registryFile = registryPathFor(settingsPath);
+  const registry = readRegistry(registryFile);
+  const prevList = Array.isArray(registry.plugins[REGISTRY_ID]) ? registry.plugins[REGISTRY_ID] : [];
+  const prev = prevList.find((e) => e && e.scope === 'user');
+  const now = new Date().toISOString();
+  if (fs.existsSync(registryFile)) {
+    const bak = backupPath(registryFile);
+    log('hooks', `已备份插件注册表 → ${bak}`);
+  }
+  registry.plugins[REGISTRY_ID] = [{
+    scope: 'user',
+    installPath: target,
+    version: PLUGIN_VERSION,
+    installedAt: (prev && prev.installPath === target && prev.installedAt) || now,
+    lastUpdated: now,
+  }];
+  writeJson(registryFile, registry);
+  log('hooks', `已注册插件 ${REGISTRY_ID} → ${target}`);
+}
+
+function unregisterFromWorkbuddy(target, settingsPath) {
+  const registryFile = registryPathFor(settingsPath);
+  if (!fs.existsSync(registryFile)) return;
+  const registry = readRegistry(registryFile);
+  if (!Array.isArray(registry.plugins[REGISTRY_ID])) return;
+  const bak = backupPath(registryFile);
+  delete registry.plugins[REGISTRY_ID];
+  writeJson(registryFile, registry);
+  log('hooks', `已从插件注册表移除 ${REGISTRY_ID}（备份 → ${bak}）`);
+}
 
 function hookCommand(root, nodeBin, mode) {
   const entry = path.join(root, 'dist', 'guard.mjs');
@@ -257,8 +311,12 @@ function writeHooks(args, remove) {
   }
 
   if (remove) {
+    if (settings.enabledPlugins && typeof settings.enabledPlugins === 'object') {
+      delete settings.enabledPlugins[REGISTRY_ID];
+    }
     writeJson(settingsPath, settings);
-    log('hooks', '已移除全部 wb-firewall-guard 钩子');
+    unregisterFromWorkbuddy(target, settingsPath);
+    log('hooks', '已移除全部 wb-firewall-guard 钩子与插件注册');
     return;
   }
 
@@ -268,9 +326,15 @@ function writeHooks(args, remove) {
       { hooks: [{ type: 'command', command: hookCommand(target, nodeBin, mode), timeout }] },
     ];
   }
+  if (!settings.enabledPlugins || typeof settings.enabledPlugins !== 'object' || Array.isArray(settings.enabledPlugins)) {
+    settings.enabledPlugins = {};
+  }
+  settings.enabledPlugins[REGISTRY_ID] = true;
 
   writeJson(settingsPath, settings);
+  registerInWorkbuddy(target, settingsPath);
   log('hooks', `已挂载 ${Object.keys(HOOK_SPEC).length} 个事件: ${Object.keys(HOOK_SPEC).join(', ')}`);
+  log('hooks', `已启用插件 ${REGISTRY_ID}（输入侧脱敏经 prompt.submit 函数钩子生效）`);
   log('hooks', `node = ${nodeBin}`);
 }
 
@@ -376,10 +440,16 @@ function cmdVerify(args) {
   const missing = Object.keys(HOOK_SPEC).filter((event) =>
     !(hooks[event] || []).some((g) => (g.hooks || []).some((h) => isOurHook(h.command, target))),
   );
+  const registry = readJson(registryPathFor(settingsPath), {});
+  const regs = Array.isArray(registry.plugins?.[REGISTRY_ID]) ? registry.plugins[REGISTRY_ID] : [];
+  const registered = regs.some((e) => e && normPath(e.installPath) === normPath(target));
+  const enabled = !!(settings.enabledPlugins && settings.enabledPlugins[REGISTRY_ID] === true);
   const checks = [
-    ['插件目录', fs.existsSync(path.join(target, 'dist', 'guard.mjs'))],
+    ['插件目录', fs.existsSync(path.join(target, 'dist', 'guard.mjs')) && fs.existsSync(path.join(target, 'hooks', 'index.mjs'))],
     ['config.json', fs.existsSync(path.join(target, 'config.json'))],
     ['settings.json 钩子', missing.length === 0],
+    ['插件注册', registered],
+    ['插件启用', enabled],
   ];
   for (const [name, ok] of checks) log('verify', `${ok ? 'OK  ' : 'FAIL'} ${name}`);
   if (missing.length > 0) log('verify', `缺失事件: ${missing.join(', ')}`);

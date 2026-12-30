@@ -16,7 +16,7 @@ import { execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 export const PLUGIN_ID = 'wb-firewall-guard';
-export const PLUGIN_VERSION = 'v2026-12-11';
+export const PLUGIN_VERSION = 'v2026-12-30';
 export const LOG_PREFIX = '[wb-firewall-guard]';
 export const FIREWALL_API_PATH = '/api/firewall/openclaw/validate';
 
@@ -69,7 +69,7 @@ export function resolveConfig(raw = {}) {
     toolWhitelist: Array.isArray(raw.toolWhitelist) ? raw.toolWhitelist.map(String) : [],
     auditToolResult: boolFrom(raw.auditToolResult, true),
     auditOutput: boolFrom(raw.auditOutput, true),
-    onMaskedInput: raw.onMaskedInput === 'block' ? 'block' : 'log',
+    onMaskedInput: raw.onMaskedInput === 'block' ? 'block' : 'mask',
     onMaskedOutput: raw.onMaskedOutput === 'block' ? 'block' : 'log',
     // Stop 阶段命中 block 时：block = 打回让模型重答一次（第二次靠 stop_hook_active 放行，防死循环）
     //                        log   = 只告警不打断

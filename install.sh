@@ -6,7 +6,7 @@
 #    0. 检测安装包完整性：不完整（例如只下载了本脚本一个文件）时自动从 GitHub 下载整包解压后继续
 #    1. 部署插件到 ~/.workbuddy/plugins/wb-firewall-guard（旧版本自动备份，只留最近 3 份）
 #    2. 写入 config.json（firewallUrl / authKey / debug / blockTip …）
-#    3. 备份 ~/.workbuddy/settings.json 并把 6 个钩子合并进去（幂等，重复执行不会堆积）
+#    3. 备份 ~/.workbuddy/settings.json 并把 5 个命令钩子合并进去，同时注册启用插件（输入脱敏函数钩子 / mods）
 #    4. 向防火墙后端注册本机设备（device_id 与插件运行时同源）
 #    5. 校验钩子已生效
 #
@@ -48,6 +48,7 @@ err()  { printf '[%s] [ERROR] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >&2; }
 pkg_complete() {
   [[ -f "$1/dist/install-helper.mjs" && -f "$1/dist/guard.mjs" \
      && -f "$1/dist/firewall.mjs" && -f "$1/dist/extract.mjs" \
+     && -f "$1/hooks/index.mjs" && -f "$1/hooks/hooks.json" \
      && -f "$1/config.example.json" ]]
 }
 

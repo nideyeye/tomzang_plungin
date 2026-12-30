@@ -1,16 +1,18 @@
 # wb-firewall-guard
 
-WorkBuddy 内容安全审计插件：把**用户输入、工具调用、工具结果、模型输出**四个通道的内容送到防火墙后端做判定，命中则拦截 / 二次确认 / 记录告警。
+WorkBuddy 内容安全审计插件：把**用户输入、工具调用、工具结果、模型输出**四个通道的内容送到防火墙后端做判定，命中则拦截 / 二次确认 / 脱敏替换 / 记录告警。
 
 安装一行命令完成：参数解析 → 部署 → 写配置 → 注册设备 → 校验 → 自动备份。
 Windows 端 `install.bat` 双击即可，PowerShell 与 bash 两端复用同一个安装内核
 `dist/install-helper.mjs`，行为完全一致。
 
 ```
-用户输入 ──▶ UserPromptSubmit ──┐
+用户输入 ──▶ prompt.submit(mod) ─┐
 工具调用 ──▶ PreToolUse ────────┤
 工具结果 ──▶ PostToolUse ───────┼──▶ 防火墙后端 ──▶ block / ask / mask / pass
 模型输出 ──▶ Stop ─────────────┘
+
+输入侧命中 mask 时：masked_content.prompt 直接替换用户输入，模型只看到脱敏文本。
 ```
 
 - 阻断提问 / 阻断收尾 → `exit 2` + `decision:"block"`
@@ -82,7 +84,7 @@ powershell -ExecutionPolicy Bypass -File ./install.ps1 -FirewallUrl http://${防
 | 0 | 检测安装包完整性（`dist/` + `config.example.json`），不完整时依次尝试 GitHub 直连与加速镜像下载整包，解压到脚本旁的 `wb-firewall-guard-pkg/`，全部失败回退本地缓存 |
 | 1 | 部署插件到 `~/.workbuddy/plugins/wb-firewall-guard`，旧版本先备份（`.bak-<时间戳>`，自动只留最近 3 份） |
 | 2 | 合并写入 `config.json`（保留已有键，重装不丢配置） |
-| 3 | 备份 `settings.json`，把 6 个钩子合并进 `hooks` 字段；按 command 里的插件名去重，**重复安装不会堆积** |
+| 3 | 备份 `settings.json`，把 5 个命令钩子合并进 `hooks` 字段，并把 `wb-firewall-guard@local` 写入 `enabledPlugins` 与 `plugins/installed_plugins.json`（输入侧脱敏由函数钩子 `prompt.submit` 生效）；按插件名去重，**重复安装不会堆积** |
 | 4 | 向 `<firewallUrl>/api/firewall/openclaw/device/register` 注册本机（`device_id` 与插件运行时同源，取的是同一个硬件指纹函数） |
 | 5 | 校验插件目录 / config / 钩子三处是否就位，任一缺失退出码 4 |
 
@@ -99,11 +101,12 @@ powershell -ExecutionPolicy Bypass -File ./install.ps1 -FirewallUrl http://${防
 |---|---|
 | `install.sh` / `install.ps1` / `install.bat` | 一键安装（bat = 双击入口，转调 ps1） |
 | `uninstall.sh` / `uninstall.ps1` / `uninstall.bat` | 一键卸载（默认保留插件目录，`--purge` / `-Purge` 连目录一起删） |
-| `dist/guard.mjs` | 钩子入口：`session / input / tool / tool_result / output`，支持 `--explain` 排误判 |
+| `hooks/index.mjs` + `hooks/hooks.json` | 函数钩子（mods）入口：`prompt.submit` 输入侧脱敏 / 拦截 |
+| `dist/guard.mjs` | 命令钩子入口：`session / input / tool / tool_result / output`，支持 `--explain` 排误判 |
 | `dist/firewall.mjs` | 配置、设备指纹、审计 API 客户端、日志（fail-open） |
 | `dist/extract.mjs` | 元数据剥离、SKILL.md 识别、转录解析 |
 | `dist/install-helper.mjs` | 跨平台安装内核（deploy / config / hooks / register / verify / uninstall） |
-| `.codebuddy-plugin/plugin.json` + `hooks/hooks.json` | 插件清单，走插件市场分发时用（脚本安装走 user settings，不依赖它） |
+| `.codebuddy-plugin/plugin.json` | 插件清单（插件注册表按此识别插件身份） |
 | `config.example.json` | 配置模板，安装时生成 `config.json` |
 
 ---
@@ -119,7 +122,8 @@ powershell -ExecutionPolicy Bypass -File ./install.ps1 -FirewallUrl http://${防
 | `toolWhitelist` | `WebSearch/WebFetch/Glob/Grep/TodoWrite/Task*` | 跳过送审的工具（**Read 不放行**，否则 SKILL.md 正文审计会被跳过） |
 | `auditToolResult` | `true` | PostToolUse 工具结果送审开关 |
 | `auditOutput` | `true` | Stop 模型输出送审开关 |
-| `onMaskedInput` / `onMaskedOutput` | `log` | 命中脱敏时仅记录（`log`）还是阻断（`block`） |
+| `onMaskedInput` | `mask` | 输入命中脱敏：`mask` 用 `masked_content.prompt` 替换输入后发给模型；`block` 直接拦下并展示 `blockTip` |
+| `onMaskedOutput` | `log` | 输出命中脱敏：`log` 仅记录；`block` 打回让模型重答（暂不支持替换最终回复文本） |
 | `onBlockedOutput` | `block` | Stop 判 block 时打回让模型重答一次（`block`）还是只告警（`log`） |
 | `outputAuditIncludesPrompt` | `false` | Stop 阶段是否连用户提问一起送审。默认只审模型自己说的话 |
 | `blockTip` / `blockMessage` | 内置文案 | 拦截提示 |
@@ -135,7 +139,8 @@ powershell -ExecutionPolicy Bypass -File ./install.ps1 -FirewallUrl http://${防
 | 事件 | mode | 审什么 | 送审字段 | 判 block 时 |
 |---|---|---|---|---|
 | SessionStart / SessionEnd | `session` | 不送审，只记会话日志 | — | — |
-| UserPromptSubmit / UserPromptExpansion | `input` | 用户输入（剥注入标签与元数据前缀后） | stage=input, source=text | `exit 2` + `decision:"block"`，提示语为 `blockTip` |
+| prompt.submit（函数钩子） | — | 用户输入（剥注入标签后） | stage=input, source=text | `{ drop: blockTip }`；命中 mask 时用 `masked_content.prompt` 替换输入（`hooks/index.mjs`） |
+| UserPromptSubmit（旧版兼容） | `input` | 用户输入 | stage=input, source=text | `exit 2` + `decision:"block"`（仅旧安装/手工直调 guard 时使用） |
 | PreToolUse | `tool` | 工具参数 JSON；参数指向 `*/SKILL.md` 时改审 skill 正文 | stage=input, source=tool_call / skill | `exit 2` + `permissionDecision:"deny"` |
 | PostToolUse | `tool_result` | 工具入参 + 执行结果（stdout/stderr） | stage=output, source=tool_result | 结果已产生无法拦截，只告警留痕 |
 | Stop | `output` | 转录里最后一条 assistant 纯文本 | stage=output, source=text | 打回让模型重答一次，或只告警（`onBlockedOutput`） |
@@ -163,7 +168,10 @@ Stop 判 block 且 `onBlockedOutput:"block"` 时打回重答，reason 是喂给�
 
 ### 脱敏命中的处理
 
-hook 无法改写已发出的 prompt / 已生成的回复，`masked_content` 不能原地替换，只有两种处置：`log`（默认，记日志）或 `block`（input 拦下提问 / output 打回重答），由 `onMaskedInput` / `onMaskedOutput` 分别控制。
+- **输入侧（已支持真替换）**：`hooks/index.mjs` 的 `prompt.submit` 函数钩子把用户输入送审；后端返回 `masked_content.prompt` 且与原文不同时，用脱敏文本替换用户输入后再发给模型（默认）；`onMaskedInput: "block"` 时整条拦下。后端不可达 / 超时仍 **fail-open** 原样放行。
+- **输出侧（暂不支持替换）**：Stop 钩子协议无法改写最终回复文本，`masked_content.response` 只能 `log` 记录或 `block` 打回让模型重答，由 `onMaskedOutput` 控制。
+
+> 函数钩子（mods）依赖插件注册 + `enabledPlugins`，安装脚本会自动处理；仅把仓库文件拷过去不生效。
 
 ### 设备指纹（device_id）
 
