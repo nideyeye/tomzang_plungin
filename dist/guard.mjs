@@ -92,6 +92,17 @@ function askTool(reason) {
   process.exit(0);
 }
 
+/** PostToolUse 阶段替换工具结果（回给模型的 tool_result 内容，脱敏用） */
+function allowWithUpdatedToolOutput(text) {
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: 'PostToolUse',
+      updatedToolOutput: [{ type: 'text', text }],
+    },
+  }));
+  process.exit(0);
+}
+
 /**
  * Stop 阶段的 reason 是喂给「模型」的（UserPromptSubmit 的 reason 才是喂给用户的），
  * 所以这里必须给可执行的指令，而不是那句面向用户的 blockTip ——
@@ -309,13 +320,15 @@ async function handleToolResult(input, config) {
       hitRules: fw.hitRules,
       resultPreview: preview(resultText, 300),
     });
-  } else if (shouldMaskOutput(fw)) {
+  } else if (shouldMaskOutput(fw) && fw.maskedContent.response !== resultText) {
     logInfo('tool_result', 'masked_detected', {
       toolName,
       hitRules: fw.hitRules,
       originalPreview: preview(resultText, 300),
       maskedPreview: preview(fw.maskedContent.response, 300),
+      behavior: 'replace',
     });
+    return allowWithUpdatedToolOutput(fw.maskedContent.response);
   } else {
     logDebug(config, 'tool_result', 'passed', { toolName });
   }

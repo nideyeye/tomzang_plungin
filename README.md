@@ -142,7 +142,7 @@ powershell -ExecutionPolicy Bypass -File ./install.ps1 -FirewallUrl http://${防
 | prompt.submit（函数钩子） | — | 用户输入（剥注入标签后） | stage=input, source=text | `{ drop: blockTip }`；命中 mask 时用 `masked_content.prompt` 替换输入（`hooks/index.mjs`） |
 | UserPromptSubmit（旧版兼容） | `input` | 用户输入 | stage=input, source=text | `exit 2` + `decision:"block"`（仅旧安装/手工直调 guard 时使用） |
 | PreToolUse | `tool` | 工具参数 JSON；参数指向 `*/SKILL.md` 时改审 skill 正文 | stage=input, source=tool_call / skill | `exit 2` + `permissionDecision:"deny"` |
-| PostToolUse | `tool_result` | 工具入参 + 执行结果（stdout/stderr） | stage=output, source=tool_result | 结果已产生无法拦截，只告警留痕 |
+| PostToolUse | `tool_result` | 工具入参 + 执行结果（stdout/stderr） | stage=output, source=tool_result | 命中脱敏返回 `updatedToolOutput` 替换工具输出；block 仅告警留痕 |
 | Stop | `output` | 转录里最后一条 assistant 纯文本 | stage=output, source=text | 打回让模型重答一次，或只告警（`onBlockedOutput`） |
 
 出口协议三类：放行（`exit 0`，stdout 空）、二次确认（`exit 0` + `permissionDecision:"ask"`，仅 PreToolUse）、阻断（`exit 2` + `decision:"block"` / `permissionDecision:"deny"`）。
@@ -169,7 +169,8 @@ Stop 判 block 且 `onBlockedOutput:"block"` 时打回重答，reason 是喂给�
 ### 脱敏命中的处理
 
 - **输入侧（已支持真替换）**：`hooks/index.mjs` 的 `prompt.submit` 函数钩子把用户输入送审；后端返回 `masked_content.prompt` 且与原文不同时，用脱敏文本替换用户输入后再发给模型（默认）；`onMaskedInput: "block"` 时整条拦下。后端不可达 / 超时仍 **fail-open** 原样放行。
-- **输出侧（暂不支持替换）**：Stop 钩子协议无法改写最终回复文本，`masked_content.response` 只能 `log` 记录或 `block` 打回让模型重答，由 `onMaskedOutput` 控制。
+- **工具结果输出侧（已支持替换）**：PostToolUse 命中脱敏时返回 `updatedToolOutput`，把回给模型的工具输出替换为 `masked_content.response`。
+- **助手最终回复（暂不支持替换）**：Stop 钩子协议无法改写最终回复文本，`masked_content.response` 只能 `log` 记录或 `block` 打回让模型重答，由 `onMaskedOutput` 控制。
 
 > 函数钩子（mods）依赖插件注册 + `enabledPlugins`，安装脚本会自动处理；仅把仓库文件拷过去不生效。
 
